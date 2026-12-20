@@ -1,7 +1,6 @@
 import fs from "fs";
 import path from "path";
 import fetch from "node-fetch";
-import { google } from "googleapis";
 import dotenv from "dotenv";
 
 // Load .env if exists (local dev)
@@ -10,17 +9,23 @@ if (fs.existsSync(envPath)) {
   dotenv.config({ path: envPath });
 }
 
-// Spotify credentials
-const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID;
-const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET;
-if (!CLIENT_ID || !CLIENT_SECRET) {
-  console.error("Missing Spotify credentials in environment variables");
-  process.exit(1);
+// Validate all input before contacting Spotify or changing output files.
+function parseAlbumData(raw) {
+  const data = JSON.parse(raw);
+  if (!data || typeof data !== "object" || Array.isArray(data) || !Object.keys(data).length) {
+    throw new Error("album_data must be a nonempty object");
+  }
+  for (const [year, entries] of Object.entries(data)) {
+    if (!/^\d{4}$/.test(year) || !Array.isArray(entries) || !entries.length ||
+        entries.some((entry) => typeof entry !== "string" || !entry.trim())) {
+      throw new Error(`Invalid album data for year ${year}`);
+    }
+  }
+  return data;
 }
 
-// Google Sheets service account key
-const KEYFILEPATH = path.resolve(process.cwd(), "topalbums-service-account.json");
-const SHEET_ID = process.env.GOOGLE_SHEET_ID;
+const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID;
+const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET;
 
 const JSON_FOLDER = path.join("docs", "json");
 if (!fs.existsSync(JSON_FOLDER)) fs.mkdirSync(JSON_FOLDER);
@@ -99,36 +104,8 @@ async function searchAlbum(token, query, year) {
 
 
 
-// ---------------- Google Sheets ----------------
-async function getSheetAlbums(year) {
-  const auth = new google.auth.GoogleAuth({
-    keyFile: KEYFILEPATH,
-    scopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"],
-  });
-  const sheets = google.sheets({ version: "v4", auth });
-
-  try {
-    const res = await sheets.spreadsheets.values.get({
-      spreadsheetId: SHEET_ID,
-      range: year, // tab named as the year
-    });
-    return res.data.values?.flat().filter(Boolean) || [];
-  } catch (err) {
-    console.error(`Failed to fetch sheet for year ${year}:`, err);
-    return [];
-  }
-}
-
 // ---------------- Main ----------------
-async function generateYearJson(year) {
-  // Prefer local text list if present; otherwise fall back to Google Sheets
-  const localList = getLocalAlbums(year);
-  const albumsList = localList.length ? localList : await getSheetAlbums(year);
-  if (!albumsList.length) {
-    console.log(`No data found for year ${year}`);
-    return;
-  }
-
+async function generateYearJson(year, albumsList) {
   const token = await getAccessToken();
   const albums = [];
 
@@ -147,6 +124,7 @@ async function generateYearJson(year) {
   }
 
 
+  if (!albums.length) throw new Error(`No Spotify results for ${year}; existing output retained`);
   fs.writeFileSync(path.join(JSON_FOLDER, `${year}.json`), JSON.stringify(albums, null, 2));
   console.log(`\n✨ Generated json/${year}.json with ${albums.length} albums`);
 
@@ -161,11 +139,24 @@ async function generateYearJson(year) {
 
 }
 
-// Run: node fetch-covers.js 2025
-const year = process.argv[2];
-if (!year) {
-  console.error("Usage: node fetch-covers.js <year>");
-  process.exit(1);
+async function main() {
+  let data;
+  if (process.env.ALBUM_DATA !== undefined && process.env.ALBUM_DATA !== "") {
+    data = parseAlbumData(process.env.ALBUM_DATA);
+  } else {
+    const years = process.argv.slice(2);
+    if (!years.length || years.some((year) => !/^\d{4}$/.test(year))) {
+      throw new Error("Usage: node fetch-covers.js <four-digit-year> [year ...], or set ALBUM_DATA");
+    }
+    data = {};
+    for (const year of years) {
+      const entries = getLocalAlbums(year);
+      if (!entries.length) throw new Error(`No nonblank local list for ${year}`);
+      data[year] = entries;
+    }
+  }
+  if (!CLIENT_ID || !CLIENT_SECRET) throw new Error("Missing Spotify credentials in environment variables");
+  for (const [year, entries] of Object.entries(data)) await generateYearJson(year, entries);
 }
 
-generateYearJson(year);
+main().catch((error) => { console.error(error.message); process.exitCode = 1; });

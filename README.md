@@ -1,157 +1,39 @@
 # Top Albums (Music Picks)
 
-A tiny static site that lists yearly “top albums” with cover art and links to Spotify. A Node.js script reads album entries from a Google Sheet, looks them up on Spotify, and writes per‑year JSON files into the `docs/json/` folder for the frontend to render.
+A static site displaying yearly album picks with Spotify covers and links. A bound Google Apps Script sends displayed spreadsheet values to GitHub Actions; `fetch-covers.js` searches Spotify and writes `docs/json/<year>.json` and `docs/lastupdated.txt`. The frontend is in `docs/index.html`.
 
-## How It Works
-- **Data source:**
-  - Option A (preferred when present): local text file `albums/<year>.txt`, one query per line (e.g., `Artist - Album`).
-  - Option B (fallback): a Google Sheet with one tab per year (e.g., `2026`), single column of album search strings.
-- **Ingestion script:** `fetch-covers.js`
-  - Authenticates to Spotify via Client Credentials.
-  - Reads album queries from `albums/<year>.txt` if it exists; otherwise reads the target year’s tab from the Google Sheet using a service account.
-  - For each row (album query), performs a Spotify search constrained by that year and selects a preferred result (prioritizes `album`/`ep`, otherwise the first result).
-  - Writes `docs/json/<year>.json` as an array of album objects and updates `docs/lastupdated.txt` with a timestamp.
-- **Frontend:** `docs/index.html`
-  - On load, determines a year range from the current year down to 2010 and renders a navigation strip.
-  - Fetches `docs/json/<year>.json` for each year and displays cards with cover art, artist, and album name linking to Spotify.
-  - Reads `docs/lastupdated.txt` to display a “Last updated” timestamp, handling both local preview and GitHub Pages hosting paths.
+## Migration (in order)
 
-## Repository Structure
-- `fetch-covers.js`: Node script to generate per‑year JSON and update timestamp.
-- `package.json`: Scripts and dependencies.
-- `topalbums-service-account.json`: Google service account key (keep private; not for commit. Store in repo secrets instead).
-- `docs/`
-  - `index.html`: Static site that renders albums.
-  - `lastupdated.txt`: Auto‑updated timestamp from the generator script.
-  - `json/`: Per‑year album JSON files (e.g., `2024.json`).
-  
-Optional:
-- `albums/`: Plain‑text per‑year lists (e.g., `albums/2026.txt`) used instead of Sheets if present.
+1. Merge/deploy the new `generate.yml` and `fetch-covers.js` to the repository's `master` branch **before** replacing the Apps Script. The new workflow is not compatible with the old years-only Sheets API dispatch unless local text lists exist.
+2. In the bound spreadsheet's Apps Script project, replace the old `EditTrigger.gs` and `Code.gs` with these complete files. Remove old duplicate function definitions and any hardcoded token. Preserve existing `edited-YYYY` and `lastGitHubTriggered` Script Properties. Set `GITHUB_TOKEN` in **Script Properties** to a GitHub token authorized to dispatch Actions for `karmck/topalbums`; never put it in code. The workflow needs `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` repository secrets and permission to commit generated files.
+3. Install an **installable edit trigger** for `onEdit` and a time-driven trigger for `checkAndTrigger`. Remove obsolete duplicate triggers. Authorize the requested spreadsheet and external-request permissions. Reopen the sheet to load the menu.
+4. Run `resyncAllYears` once to mark every four-digit year tab for the next scheduled batch, or use **GitHub Sync → Send current tab to GitHub** for one year. Check Apps Script executions and the resulting GitHub Actions run. Only after verifying the migration, retire the old Sheets API service-account credentials and repository secrets if no other process uses them.
 
-## Requirements
-- Node.js 18+ recommended.
-- Spotify Developer app (Client ID/Secret).
-- Google Cloud service account with access to the target Google Sheet (read‑only is sufficient).
+## Sync behavior
 
+Each four-digit tab is read using displayed cell values across the used range in row-major order. Whitespace-only cells are omitted; other displayed values are sent intact. One `album_data` input contains a JSON object such as `{"2024":["Artist - Album"],"2025":["Another album"]}`. It is not written to album text files. GitHub Actions validates the entire mapping before generation and dispatch input takes precedence over local lists.
 
+Edits record `edited-YYYY` ISO timestamps. The periodic function batches pending years, honoring the old `lastGitHubTriggered` watermark for years without a new per-year acknowledgement. A script lock covers the snapshot, dispatch and acknowledgement; each sent year is acknowledged only if its edit marker still matches. Manual sync sends the selected year even if unchanged and never acknowledges other years. `resyncAllYears` marks all year tabs for another batch. Optional operational messages are appended to a `Logs` tab if it exists. An empty/missing tab, missing token, non-2xx response, or request body over the conservative 60,000-byte limit fails without acknowledging the batch. Fix the issue and retry; to recover an oversized batch, send individual tabs via the menu (an individual oversized tab must be reduced). Blank tabs cannot be used to delete existing output.
 
-## Environment Variables
-Provide these via a `.env` file in the project root or your shell environment:
+**Acceptance is not completion:** GitHub's successful dispatch response only means it accepted the request. The script does not monitor the Actions result. Check Actions and use manual sync or resync after a failed or superseded run. GitHub concurrency allows at most one running and one pending run in the group and may replace an older pending run; it does not guarantee every accepted snapshot executes. Avoid rapid consecutive dispatches and resync if needed. Concurrent edits are tracked by the installed edit trigger, but edits made by scripts/API or while the trigger is unavailable must be resynced manually. Generation commits may also fail if `master` advances before the push; retry/resync rather than force-pushing.
 
-```
-SPOTIFY_CLIENT_ID=your_spotify_client_id
-SPOTIFY_CLIENT_SECRET=your_spotify_client_secret
-GOOGLE_SHEET_ID=your_google_sheet_id
+The generator refuses to replace a year with an empty result if no Spotify search succeeds. Partial Spotify search failures can still yield a partial list; inspect Actions logs and rerun if necessary.
+
+## Local text lists and manual workflow runs
+
+Optional `albums/<year>.txt` files contain one query per line. Pushing changes to these files triggers generation of changed valid four-digit years; deletions do not erase published JSON. For a manual Actions run, provide either `album_data` or comma-separated `years` (for example `2024,2025`) to regenerate from committed text files. Do not provide both. Missing or blank local lists fail safely. Spreadsheet dispatches always use their supplied data, even if a text file exists.
+
+For local generation, install Node.js 20+ and run:
+
+```sh
+npm ci
+SPOTIFY_CLIENT_ID=... SPOTIFY_CLIENT_SECRET=... node fetch-covers.js 2025
 ```
 
-Also place your Google service account key at the project root as `topalbums-service-account.json`.
+Credentials can instead be placed in an untracked `.env`. To preview the site, run `npm run serve` and open http://localhost:3000. Run offline mocked tests with `node --test test/*.test.cjs`.
 
-## Google Sheets Setup
-- Create a Google Sheet with one tab per year (e.g., `2026`).
-- In each year tab, list album search strings—ideally `Artist - Album`—one per row in the first column.
-- Share the sheet with your service account’s email so it can read it.
-- Copy the Sheet ID (the value in the URL between `/d/` and `/edit`). Use this for `GOOGLE_SHEET_ID`.
+## Output and security
 
-## Local Text Lists (optional)
-If you prefer not to use Google Sheets, create `albums/<year>.txt` with one album query per line (e.g., `Artist - Album`). When this file exists, the generator uses it and does not call the Sheets API for that year.
+`docs/json/<year>.json` contains objects with `name`, `artist`, `cover`, and `url`; covers may be blank when Spotify has no image. `docs/lastupdated.txt` holds the generation time. The site can be hosted from `docs/` on GitHub Pages.
 
-## Generating Data
-Run the script for a specific year. It will read that year’s tab, query Spotify, and write the output JSON and timestamp.
-
-```
-node fetch-covers.js 2026
-```
-
-Notes:
-- The script exits if Spotify credentials are missing.
-- If the sheet or tab is missing/inaccessible, the year will be skipped with a logged error.
-- The script prefers Spotify results with `album`/`ep` type; otherwise it uses the first result. Covers can be blank if Spotify does not return images.
-
-## Output File Format
-Each `docs/json/<year>.json` is an array of album objects with this shape:
-
-```json
-[
-  {
-    "name": "Album Title",
-    "artist": "Artist Name",
-    "cover": "https://i.scdn.co/image/...",  
-    "url": "https://open.spotify.com/album/..."
-  }
-]
-```
-
-The timestamp file `docs/lastupdated.txt` is a single‑line string in `en-GB` format, e.g.:
-
-```
-22/01/2026 15:50:49
-```
-
-## Preview Locally
-Install deps and serve the static site from `docs/`:
-
-```
-npm install
-npm run serve
-```
-
-Then open http://localhost:3000.
-
-## Hosting
-- The site is static; you can host the `docs/` folder on GitHub Pages.
-- `index.html` includes logic to load `lastupdated.txt` correctly on GitHub Pages when published under a repository path (e.g., `/topalbums/`).
-
-## CI (GitHub Actions)
-When running in GitHub Actions, create the Google service account key file from a repository secret before invoking the generator. Example step (from the workflow):
-
-```yaml
-# Generate the service-account file from the repo secret
-- name: Setup Google Service Account
-  run: |
-    echo '${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}' > topalbums-service-account.json
-```
-
-Then run the generator with your year(s) and environment variables sourced from secrets:
-
-```yaml
-- name: Generate JSON
-  env:
-    SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
-    SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
-    GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-  run: |
-    node fetch-covers.js 2026
-
-If you commit `albums/<year>.txt` files, the workflow can also detect changed years from that folder (see the `paths: "albums/*.txt"` trigger) and the script will use those local lists instead of Sheets for those years.
-```
-## The Service Account JSON 
-This file is NOT generated by Google Sheets. It is created in Google Cloud Console when you generate a key for a Service Account:
-- Create/select a GCP project and enable the “Google Sheets API”.
-- IAM & Admin → Service Accounts → Create Service Account.
-- Add Key → Create new key → JSON → Download. Save this as `topalbums-service-account.json` at the repo root (or inject via CI).
-- Share your Google Sheet with the service account’s email (e.g., `name@project-id.iam.gserviceaccount.com`) so it can read the sheet.
-
-Optional alternatives:
-
-Base64-encode the JSON in a secret and base64 -d it in CI.
-Change the script to read credentials from an env var and use google.auth.fromJSON(...) if you prefer not to write a file.
-
-## Customization
-- **Year range:** The frontend currently renders from the current year down to 2010. To change this, edit the range generation in `docs/index.html`.
-- **Album matching:** Adjust the Spotify search limit, filters, or selection logic in `searchAlbum()` inside `fetch-covers.js` if you want stricter/looser matching.
-
-## Troubleshooting
-- **Missing credentials:** Ensure `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, and `GOOGLE_SHEET_ID` are set. The script will exit early if Spotify creds are missing.
-- **Sheet access errors (403/404):** Confirm the service account email has access and the tab name matches the year you pass to the script.
-- **Empty images:** Some Spotify items may lack images; the script writes an empty string for `cover` in that case.
-- **Rate limits:** Heavy use may trigger Spotify rate limiting. Re‑run later or lower the search volume.
-
-## Scripts
-From `package.json`:
-
-- `serve`: Preview the static site locally.
-- `start`: Invokes `node fetch-covers.js` without arguments (will show usage). Prefer running `node fetch-covers.js <year>` directly.
-
-## Security
-- Do not commit `topalbums-service-account.json` or your `.env` file.
-- Rotate credentials if they leak and restrict your Google service account to the minimum scopes needed (read‑only Sheets).
+Keep `.env`, tokens and service-account keys out of the repository. No Google Sheets API, service-account key, or `GOOGLE_SHEET_ID` is required for the new dispatch path. Rotate any credentials that have leaked.
