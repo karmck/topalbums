@@ -1,70 +1,9 @@
-name: Generate Albums and Deploy GH-Pages
-
-on:
-  workflow_dispatch:
-    inputs:
-      album_data:
-        description: 'JSON object mapping years to nonempty arrays of album queries'
-        required: false
-        type: string
-      years:
-        description: 'Comma-separated years to regenerate from albums/<year>.txt (when album_data is empty)'
-        required: false
-        type: string
-  push:
-    branches: [master]
-    paths: ['albums/*.txt']
-
-permissions:
-  contents: write
-
-# Serialize generation; GitHub can still replace an older pending run.
-concurrency:
-  group: topalbums-generation
-  cancel-in-progress: false
-
+name: OpenCode permission check
+on: workflow_dispatch
+permissions: {}
 jobs:
-  build-and-deploy:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 1
     steps:
-      - uses: actions/checkout@v3
-        with:
-          ref: master
-          fetch-depth: 0
-      - uses: actions/setup-node@v3
-        with:
-          node-version: 20
-      - run: npm ci
-      - name: Generate JSON
-        env:
-          ALBUM_DATA: ${{ inputs.album_data }}
-          INPUT_YEARS: ${{ inputs.years }}
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
-          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == workflow_dispatch && -n "$ALBUM_DATA" ]]; then
-            if [[ -n "$INPUT_YEARS" ]]; then echo 'Use album_data or years, not both' >&2; exit 1; fi
-            node fetch-covers.js
-          elif [[ "$EVENT_NAME" == workflow_dispatch ]]; then
-            if [[ ! "$INPUT_YEARS" =~ ^[0-9]{4}(,[0-9]{4})*$ ]]; then echo 'Invalid years' >&2; exit 1; fi
-            IFS=, read -r -a years <<< "$INPUT_YEARS"
-            node fetch-covers.js "${years[@]}"
-          else
-            mapfile -t years < <(git diff --name-only --diff-filter=ACMR "$BEFORE" "$AFTER" -- 'albums/*.txt' | sed -nE 's|^albums/([0-9]{4})\.txt$|\1|p' | sort -u)
-            if (( ${#years[@]} == 0 )); then echo 'No changed year lists to generate'; exit 0; fi
-            node fetch-covers.js "${years[@]}"
-          fi
-      - name: Commit and push generated files
-        run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add docs/json docs/lastupdated.txt
-          if ! git diff --cached --quiet; then
-            git commit -m 'Update generated albums'
-            git push origin HEAD:master
-          fi
+      - run: echo "Branch-only Actions permission check"
